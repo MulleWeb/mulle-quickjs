@@ -384,7 +384,8 @@ static const JSPropDef js_global_object[] = {
     JS_CFUNC_DEF("print", 1, js_print),
 /* mulle-quickjs: the two userdata classes the Objective-C bridge wraps values
    in -- "id" for a mulle-objc object and "void *" for a raw pointer, matching
-   mulle_js_new_object()/_mulle_js_object_get_id() in MulleJS. They are user
+   mulle_js_marshal_new_object_userdata()/mulle_js_marshal_object_from_userdata()
+   in MulleJS. They are user
    classes because their payload is a host pointer this engine never
    interprets, and they are referenced from here rather than defined here
    because only the embedding program knows which tags it needs: the symbols
@@ -395,8 +396,8 @@ static const JSPropDef js_global_object[] = {
    The classes are deliberately not constructible from JavaScript: a wrapper
    is only ever created from C via JS_NewObjectClassUser(). */
 #ifdef CONFIG_CLASS_MULLEJS
-    JS_PROP_CLASS_DEF("id", &mjs_id_class),
-    JS_PROP_CLASS_DEF("void *", &mjs_voidptr_class),
+    JS_PROP_CLASS_DEF("id", &mulle_js_id_class),
+    JS_PROP_CLASS_DEF("void *", &mulle_js_voidptr_class),
 #endif
 #ifdef CONFIG_CLASS_EXAMPLE
     JS_PROP_CLASS_DEF("Rectangle", &js_rectangle_class),
