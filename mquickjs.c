@@ -220,6 +220,9 @@ struct JSContext {
     BOOL objective_c_enabled : 8; /* mulle-quickjs: Objective-C extensions */
     JSObjCSendFunc objc_send_func; /* mulle-quickjs: send hook, NULL = none */
     void *objc_send_opaque; /* mulle-quickjs: the hook's opaque pointer */
+    JSClassLookupFunc objc_class_lookup_func; /* mulle-quickjs: a name that is
+                                                 not a variable as a class */
+    void *objc_class_lookup_opaque;
     /* mulle-quickjs: C functions registered at runtime by the host, so an
        embedding application does not have to enumerate them in a generated
        stdlib. Deliberately allocated with the C allocator rather than from the
@@ -3775,6 +3778,25 @@ JSObjCSendFunc JS_GetObjCSendFunc(JSContext *ctx, void **opaque)
     return ctx->objc_send_func;
 }
 
+/* mulle-quickjs: the host resolves a name that is used as the receiver of a
+ * message send. Zeroed context, so the default is no hook, which leaves the
+ * name an undefined variable.
+ */
+void JS_SetObjCClassLookupFunc(JSContext *ctx, JSClassLookupFunc func,
+                               void *opaque)
+{
+    ctx->objc_class_lookup_func   = func;
+    ctx->objc_class_lookup_opaque = opaque;
+}
+
+
+JSClassLookupFunc JS_GetObjCClassLookupFunc(JSContext *ctx, void **opaque)
+{
+    if (opaque)
+        *opaque = ctx->objc_class_lookup_opaque;
+    return ctx->objc_class_lookup_func;
+}
+
 void *JS_GetContextOpaque(JSContext *ctx)
 {
     return ctx->opaque;
@@ -6031,6 +6053,65 @@ JSValue JS_Call(JSContext *ctx, int call_flags)
                 *--sp = val;
             }
             BREAK;
+        /* mulle-quickjs: the receiver of a message send. Reads like
+           OP_get_var_ref_nocheck, but a name that is not a variable is offered
+           to the host before it is an error, because a receiver written as a
+           bare name is usually a class and only the host knows its classes. */
+        CASE(OP_objc_receiver):
+            {
+                int idx;
+                JSObject *p;
+                JSVarRef *pv;
+                JSClassLookupFunc func;
+                JSCStringBuf buf;
+                const char *name;
+                char name_buf[256];
+                size_t len;
+
+                idx = get_u16(pc);
+                p = JS_VALUE_TO_PTR(fp[FRAME_OFFSET_FUNC_OBJ]);
+                pv = JS_VALUE_TO_PTR(p->u.closure.var_refs[idx]);
+                if (pv->is_detached)
+                    val = pv->u.value;
+                else
+                    val = *pv->u.pvalue;
+
+                func = ctx->objc_class_lookup_func;
+                if (unlikely(val == JS_TAG_UNINITIALIZED && func != NULL)) {
+                    SAVE();
+                    name = JS_ToCStringLen(ctx, &len, ((JSValueArray *) JS_VALUE_TO_PTR(b->ext_vars))->arr[2 * idx], &buf);
+                    if (!name) {
+                        RESTORE();
+                        goto exception;
+                    }
+                    if (len < sizeof(name_buf)) {
+                        /* copied before the hook runs: it allocates, and the
+                           collector moves the string this points into */
+                        memcpy(name_buf, name, len);
+                        name_buf[len] = '\0';
+                        val = (*func)(ctx, name_buf, ctx->objc_class_lookup_opaque);
+                    } else {
+                        val = JS_TAG_UNINITIALIZED;
+                    }
+                    RESTORE();
+                    if (JS_IsException(val))
+                        goto exception;
+                }
+                if (unlikely(val == JS_TAG_UNINITIALIZED)) {
+                    /* no hook, no class of that name, or a name too long to be
+                       one: report it exactly like a plain read of the
+                       variable */
+                    JSValueArray *ext_vars = JS_VALUE_TO_PTR(b->ext_vars);
+                    SAVE();
+                    val = JS_ThrowReferenceError(ctx, "variable '%"JSValue_PRI"' is not defined", ext_vars->arr[2 * idx]);
+                    RESTORE();
+                    goto exception;
+                }
+                pc += 2;
+                *--sp = val;
+            }
+            BREAK;
+
         CASE(OP_put_var_ref):
         CASE(OP_put_var_ref_nocheck):
             {
@@ -9818,6 +9899,17 @@ static int js_parse_postfix_expr(JSParseState *s, int state, int parse_flags)
                 if (s->ctx->objective_c_enabled &&
                     (s->token.val == TOK_IDENT ||
                      s->token.val >= TOK_FIRST_KEYWORD)) {
+                    /* @mulle-objc@: the receiver was written as a bare name, so
+                     * it may name a class instead of a variable. Only a global
+                     * read can come out undefined (a local, a literal, a member,
+                     * a call has a value by construction), so that read is what
+                     * gets the fallback: the same opcode with the same operand,
+                     * which asks the host when the name is not a variable. */
+                    if (s->last_opcode_pos >= 0) {
+                        uint8_t *last_byte_code = get_byte_code(s);
+                        if (last_byte_code[s->last_opcode_pos] == OP_get_var_ref)
+                            last_byte_code[s->last_opcode_pos] = OP_objc_receiver;
+                    }
                     static const char send_name[] = "__mulle_objc_send";
                     JSValue munamed, mname;
                     JSGCRef mname_ref;
@@ -11632,12 +11724,14 @@ static void convert_ext_vars_to_local_vars_bytecode(JSParseState *s,
         case OP_put_var_ref:
         case OP_get_var_ref_nocheck:
         case OP_put_var_ref_nocheck:
+        case OP_objc_receiver: /* mulle-quickjs: reads like OP_get_var_ref */
             var_idx = get_u16(byte_code + pos + 1);
             if (var_idx >= var_start && var_idx < var_end) {
                 j = var_idx - var_start;
                 put_u16(byte_code + pos + 1, cvt_tab[j].new_var_idx);
                 if (cvt_tab[j].is_local) {
-                    if (op == OP_get_var_ref || op == OP_get_var_ref_nocheck) {
+                    if (op == OP_get_var_ref || op == OP_get_var_ref_nocheck ||
+                        op == OP_objc_receiver) {
                         byte_code[pos] = OP_get_loc;
                     } else {
                         byte_code[pos] = OP_put_loc;

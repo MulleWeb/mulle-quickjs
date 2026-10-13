@@ -293,6 +293,31 @@ typedef JSValue (*JSObjCSendFunc)(JSContext *ctx, JSValue *this_val,
 void JS_SetObjCSendFunc(JSContext *ctx, JSObjCSendFunc func, void *opaque);
 JSObjCSendFunc JS_GetObjCSendFunc(JSContext *ctx, void **opaque);
 
+/* mulle-quickjs: hook for a name that is used as the receiver of a message send
+   and is not a variable.
+
+   In `[Foo bar]` the receiver is an expression like any other, so `Foo` is a
+   variable read -- but in Objective-C a receiver is very often a *class*, and
+   which classes exist is only known to the runtime. The compiler therefore emits
+   OP_objc_receiver for a receiver written as a bare name: it reads the variable,
+   and when there is no such variable it asks this hook to turn the name into a
+   value. The value returned is used as the receiver, so the class lookup happens
+   at the send, not once at startup -- a class that appears later, or one the host
+   would rather not put in the global object, is found just the same.
+
+   A host that has no class by that name should either return JS_UNINITIALIZED,
+   which makes the engine report the name as an undefined variable, or throw, so
+   that the error says what it knows (`unknown class "Foo"`). Returning
+   JS_EXCEPTION propagates an exception to JavaScript. No hook installed means
+   the name is just an undefined variable.
+
+   `name` is NUL terminated and valid only for the duration of the call. */
+typedef JSValue (*JSClassLookupFunc)(JSContext *ctx, const char *name,
+                                     void *opaque);
+void JS_SetObjCClassLookupFunc(JSContext *ctx, JSClassLookupFunc func,
+                               void *opaque);
+JSClassLookupFunc JS_GetObjCClassLookupFunc(JSContext *ctx, void **opaque);
+
 void JS_SetInterruptHandler(JSContext *ctx, JSInterruptHandler *interrupt_handler);
 void JS_SetRandomSeed(JSContext *ctx, uint64_t seed);
 JSValue JS_GetGlobalObject(JSContext *ctx);

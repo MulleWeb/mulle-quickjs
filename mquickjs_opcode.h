@@ -121,6 +121,10 @@ DEF(    get_var_ref, 3, 0, 1, var_ref)
 DEF(    put_var_ref, 3, 1, 0, var_ref) /* must come after get_var_ref */
 DEF(get_var_ref_nocheck, 3, 0, 1, var_ref) 
 DEF(put_var_ref_nocheck, 3, 1, 0, var_ref)
+/* mulle-quickjs: the receiver of a message send. Reads like get_var_ref_nocheck,
+   but a name that is not a variable is offered to the host (JS_SetObjCClassLookupFunc)
+   instead of being an error, so that [Foo bar] can name a class. */
+DEF(  objc_receiver, 3, 0, 1, var_ref)
 DEF(       if_false, 5, 1, 0, label)
 DEF(        if_true, 5, 1, 0, label) /* must come after if_false */
 DEF(           goto, 5, 0, 0, label) /* must come after if_true */
