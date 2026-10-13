@@ -1,0 +1,30 @@
+# Build artifacts produced by the upstream Makefile.
+# Mirrors its `clean` target -- everything listed here is regenerable,
+# so nothing in this file should ever be committed.
+#
+# This file is mulle-quickjs's own addition; upstream carries no .gitignore.
+
+# object files / dependency files / editor backups
+*.o
+*.d
+*~
+
+# generated standard library and atom tables
+mqjs_stdlib
+mqjs_stdlib.h
+example_stdlib
+example_stdlib.h
+mquickjs_build_atoms
+mquickjs_atom.h
+
+# built programs
+mqjs
+example
+test_builtin.bin
+
+# test programs
+tests/*.o
+tests/*.d
+
+# link outputs of an inplace build (the craftinfo builds here, not in build/)
+*.a

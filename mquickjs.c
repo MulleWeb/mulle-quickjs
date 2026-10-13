@@ -217,6 +217,17 @@ struct JSContext {
     uint32_t min_free_size; /* min free size between heap_free and the
                                bottom of the stack */
     BOOL in_out_of_memory : 8; /* != 0 if generating the out of memory object */
+    BOOL objective_c_enabled : 8; /* mulle-quickjs: Objective-C extensions */
+    JSObjCSendFunc objc_send_func; /* mulle-quickjs: send hook, NULL = none */
+    void *objc_send_opaque; /* mulle-quickjs: the hook's opaque pointer */
+    /* mulle-quickjs: C functions registered at runtime by the host, so an
+       embedding application does not have to enumerate them in a generated
+       stdlib. Deliberately allocated with the C allocator rather than from the
+       JS heap: the VM is meant to be cheap and short lived, so this must not
+       consume arena space nor be part of the GC. */
+    struct JSDynamicFunc **dyn_funcs;
+    int dyn_funcs_len;
+    int dyn_funcs_cap;
     uint8_t n_rom_atom_tables;
     uint8_t string_pos_cache_counter; /* used for string_pos_cache[] update */
     uint16_t class_count; /* number of classes including user classes */
@@ -2413,6 +2424,15 @@ JSValue JS_NewObjectClassUser(JSContext *ctx, int class_id, uint32_t n_values)
     uint32_t i;
     assert(class_id >= JS_CLASS_USER);
     assert(n_values <= 254); /* arbitrary but limited by the bit width of extra_size */
+    /*
+     * mulle-quickjs: class_proto has class_count entries, so a class_id at or
+     * beyond class_count would read past the end of the array. The stock
+     * stdlib declares no user classes at all (class_count == JS_CLASS_USER),
+     * so this is reachable from any host that wraps a value as userdata.
+     */
+    if (class_id < JS_CLASS_USER || class_id >= (int) ctx->class_count)
+        return JS_ThrowTypeError(ctx,
+                    "user class %d is not declared by this stdlib", class_id);
     p = JS_NewObjectProtoClass1(ctx, ctx->class_proto[class_id], class_id,
                                 sizeof(JSObjectUserData) + n_values * sizeof(JSValue));
     if (!p)
@@ -3691,19 +3711,31 @@ JSContext *JS_NewContext(void *mem_start, size_t mem_size, const JSSTDLibraryDef
     return JS_NewContext2(mem_start, mem_size, stdlib_def, FALSE);
 }
 
+/* mulle-quickjs: defined with the rest of the dynamic C function support,
+   below. Declared here because JS_FreeContext() releases the host's functions. */
+static void mulle_objc_free_dynamic_functions(JSContext *ctx);
+
+
 void JS_FreeContext(JSContext *ctx)
 {
     uint8_t *ptr;
     int size;
     JSObject *p;
-    
+
+    /* mulle-quickjs: release the host's dynamically registered functions.
+       Their names are GC roots, so this has to happen before the context is
+       abandoned. Doing it here is what keeps an ephemeral VM leak free. */
+    mulle_objc_free_dynamic_functions(ctx);
+
     /* call the user C finalizers */
     /* XXX: could disable it when prepare_compilation = true */
     ptr = ctx->heap_base;
     while (ptr < ctx->heap_free) {
         size = get_mblock_size(ptr);
         p = (JSObject *)ptr;
+        /* mulle-quickjs: bounded by class_count, same as in gc_mark_all() */
         if (p->mtag == JS_MTAG_OBJECT && p->class_id >= JS_CLASS_USER &&
+            p->class_id < (int) ctx->class_count &&
             ctx->c_finalizer_table[p->class_id - JS_CLASS_USER] != NULL) {
             ctx->c_finalizer_table[p->class_id - JS_CLASS_USER](ctx, p->u.user.opaque);
         }
@@ -3714,6 +3746,33 @@ void JS_FreeContext(JSContext *ctx)
 void JS_SetContextOpaque(JSContext *ctx, void *opaque)
 {
     ctx->opaque = opaque;
+}
+
+/* mulle-quickjs: enable the Objective-C syntax extensions.
+ * Disabled by default, so that "id" and friends remain usable as ordinary
+ * JavaScript identifiers for every other consumer of the engine.
+ */
+void JS_EnableObjectiveC(JSContext *ctx, JS_BOOL enable)
+{
+    ctx->objective_c_enabled = enable;
+}
+
+/* mulle-quickjs: the embedding application installs the message-send hook.
+ * The context is zeroed at creation (JS_NewContext2), so the default is no
+ * hook, which makes the send return the selector string.
+ */
+void JS_SetObjCSendFunc(JSContext *ctx, JSObjCSendFunc func, void *opaque)
+{
+    ctx->objc_send_func   = func;
+    ctx->objc_send_opaque = opaque;
+}
+
+
+JSObjCSendFunc JS_GetObjCSendFunc(JSContext *ctx, void **opaque)
+{
+    if (opaque)
+        *opaque = ctx->objc_send_opaque;
+    return ctx->objc_send_func;
 }
 
 void *JS_GetContextOpaque(JSContext *ctx)
@@ -3815,6 +3874,152 @@ static JSValue reloc_c_func_name(JSContext *ctx, JSValue val)
     return val;
 }
 
+
+/*
+ * mulle-quickjs: dynamically registered C functions.
+ *
+ * A JSCFunctionDef's `name` is a JSValue and the GC is compacting, so the name
+ * is held in a JSGCRef. That means the node holding the ref must never move,
+ * hence one allocation per function and an array of *pointers* to them. The
+ * array is indexed by the function's table index, so lookup stays O(1) on the
+ * call path.
+ */
+struct JSDynamicFunc
+{
+    JSCFunctionDef   def;
+    JSGCRef          name_ref;   /* must not move once registered */
+};
+
+
+/* indices at or above this are dynamic; the ROM table is well below it */
+#define JS_CFUNCTION_DYNAMIC_BASE   0x4000
+
+
+/*
+ * The single place the C function table is read. Static indices come from the
+ * generated stdlib, dynamic ones from the host.
+ *
+ * NOTE: the returned def's `name` field is only valid for STATIC functions.
+ * For a dynamic function the name lives in a JSGCRef (see the helper below),
+ * because a JSValue copied into the def goes stale the moment anything
+ * allocates -- the GC is compacting. Read names with
+ * mulle_objc_cfunc_name(), never with `def->name`.
+ */
+static const JSCFunctionDef *mulle_objc_cfunc_at(JSContext *ctx, int idx)
+{
+    if (idx >= JS_CFUNCTION_DYNAMIC_BASE)
+    {
+        idx -= JS_CFUNCTION_DYNAMIC_BASE;
+        if (idx < ctx->dyn_funcs_len && ctx->dyn_funcs[ idx])
+            return &ctx->dyn_funcs[ idx]->def;
+        return NULL;
+    }
+    return &ctx->c_function_table[ idx];
+}
+
+
+/*
+ * The function's name, GC-safe.
+ *
+ * The GC updates JSGCRef.val when it moves the string, so the name must always
+ * be read from the ref for a dynamic function. `def.name` is only a valid
+ * JSValue for stdlib functions, whose strings live in ROM.
+ */
+static JSValue mulle_objc_cfunc_name(JSContext *ctx, int idx)
+{
+    if (idx >= JS_CFUNCTION_DYNAMIC_BASE)
+    {
+        idx -= JS_CFUNCTION_DYNAMIC_BASE;
+        if (idx < ctx->dyn_funcs_len && ctx->dyn_funcs[ idx])
+            return ctx->dyn_funcs[ idx]->name_ref.val;
+        return JS_UNDEFINED;
+    }
+    return ctx->c_function_table[ idx].name;
+}
+
+
+/*
+ * Register a C function with the context.
+ *
+ * `func_idx` in JS_NewCFunctionParams() has to index the table, and the table
+ * was previously ROM only, so a host had no way to add a function. This
+ * allocates outside the JS heap, so an ephemeral VM that registers nothing
+ * pays nothing.
+ */
+JSValue JS_NewCFunction(JSContext *ctx, JSCFunction *func, const char *name,
+                        int length)
+{
+    struct JSDynamicFunc   *node;
+    JSValue                name_val;
+    JSGCRef                tmp_ref;
+    int                    idx;
+
+    if (!func || !name || length < 0 || length > 255)
+        return JS_ThrowTypeError(ctx, "invalid C function");
+
+    if (ctx->dyn_funcs_len >= ctx->dyn_funcs_cap)
+    {
+        int                      cap;
+        struct JSDynamicFunc   **p;
+
+        cap = ctx->dyn_funcs_cap ? ctx->dyn_funcs_cap * 2 : 8;
+        p   = realloc(ctx->dyn_funcs, (size_t) cap * sizeof(*p));
+        if (!p)
+            return JS_ThrowOutOfMemory(ctx);
+        ctx->dyn_funcs     = p;
+        ctx->dyn_funcs_cap = cap;
+    }
+
+    node = malloc(sizeof(*node));
+    if (!node)
+        return JS_ThrowOutOfMemory(ctx);
+
+    /* root the node's name slot before anything can collect the string */
+    JS_AddGCRef(ctx, &node->name_ref);
+
+    name_val = JS_NewString(ctx, name);
+    if (JS_IsException(name_val))
+    {
+        JS_DeleteGCRef(ctx, &node->name_ref);
+        free(node);
+        return name_val;
+    }
+    /* no allocation between the two, so name_val cannot be collected */
+    node->name_ref.val = name_val;
+
+    node->def.func.generic = func;
+    node->def.def_type     = JS_CFUNC_generic;
+    node->def.arg_count    = (uint8_t) length;
+    node->def.magic        = 0;
+    /* deliberately NOT name_val: a copy would go stale when the GC moves the
+       string. The name is read back from name_ref.val (mulle_objc_cfunc_name). */
+    node->def.name         = JS_UNDEFINED;
+
+    idx = JS_CFUNCTION_DYNAMIC_BASE + ctx->dyn_funcs_len;
+    ctx->dyn_funcs[ ctx->dyn_funcs_len++] = node;
+
+    (void) tmp_ref;
+    return JS_NewCFunctionParams(ctx, idx, JS_UNDEFINED);
+}
+
+
+static void   mulle_objc_free_dynamic_functions(JSContext *ctx)
+{
+    int   i;
+
+    for (i = 0; i < ctx->dyn_funcs_len; i++)
+    {
+        JS_DeleteGCRef(ctx, &ctx->dyn_funcs[ i]->name_ref);
+        free(ctx->dyn_funcs[ i]);
+    }
+    /* every function registered on this context is released here; the host
+       does not manage them individually (see JS_NewCFunction) */
+    free(ctx->dyn_funcs);
+    ctx->dyn_funcs     = NULL;
+    ctx->dyn_funcs_len = 0;
+    ctx->dyn_funcs_cap = 0;
+}
+
 /* no memory allocation is done */
 /* XXX: handle bound functions */
 static JSValue js_function_get_length_name1(JSContext *ctx, JSValue *this_val,
@@ -3850,9 +4055,12 @@ static JSValue js_function_get_length_name1(JSContext *ctx, JSValue *this_val,
         } else if (p->class_id == JS_CLASS_C_FUNCTION) {
             short_func_idx = p->u.cfunc.idx;
         short_func:
-            fd = &ctx->c_function_table[short_func_idx];
+            fd = mulle_objc_cfunc_at(ctx, short_func_idx);
+            if (!fd)
+                goto fail;
             if (is_name) {
-                ret = reloc_c_func_name(ctx, fd->name);
+                ret = reloc_c_func_name(ctx,
+                          mulle_objc_cfunc_name(ctx, short_func_idx));
             } else {
                 ret = JS_NewShortInt(fd->arg_count);
             }
@@ -5425,7 +5633,9 @@ JSValue JS_Call(JSContext *ctx, int call_flags)
                         int pushed_argc;
                         short_func_idx = p->u.cfunc.idx;
                     c_function:
-                        fd = &ctx->c_function_table[short_func_idx];
+                        fd = mulle_objc_cfunc_at(ctx, short_func_idx);
+                        if (!fd)
+                            goto not_a_function;
                         /* add undefined arguments if the caller did not
                            provide enough arguments */
                         call_flags = JS_VALUE_GET_INT(sp[FRAME_OFFSET_CALL_FLAGS]);
@@ -6763,7 +6973,11 @@ static void js_dump_object(JSContext *ctx, JSObject *p, int flags)
             break;
         case JS_CLASS_C_FUNCTION:
             js_printf(ctx, "function ");
-            JS_PrintValueF(ctx, reloc_c_func_name(ctx, ctx->c_function_table[p->u.cfunc.idx].name), JS_DUMP_NOQUOTE);
+            if (!mulle_objc_cfunc_at(ctx, p->u.cfunc.idx))
+                break;
+            JS_PrintValueF(ctx,
+                reloc_c_func_name(ctx,
+                    mulle_objc_cfunc_name(ctx, p->u.cfunc.idx)), JS_DUMP_NOQUOTE);
             js_printf(ctx, "()");
             break;
         case JS_CLASS_ERROR:
@@ -6980,10 +7194,13 @@ void JS_PrintValueF(JSContext *ctx, JSValue val, int flags)
             break;
         case JS_TAG_SHORT_FUNC:
             {
-                int idx = JS_VALUE_GET_SPECIAL_VALUE(val);
-                js_printf(ctx, "function ");
-                JS_PrintValueF(ctx, reloc_c_func_name(ctx, ctx->c_function_table[idx].name), JS_DUMP_NOQUOTE);
-                js_printf(ctx, "()");
+            int idx = JS_VALUE_GET_SPECIAL_VALUE(val);
+            js_printf(ctx, "function ");
+            if (mulle_objc_cfunc_at(ctx, idx))
+                JS_PrintValueF(ctx,
+                    reloc_c_func_name(ctx, mulle_objc_cfunc_name(ctx, idx)),
+                    JS_DUMP_NOQUOTE);
+            js_printf(ctx, "()");
             }
             break;
         case JS_TAG_STRING_CHAR:
@@ -7977,6 +8194,8 @@ static void js_parse_ident(JSParseState *s, JSToken *token,
 {
     JSContext *ctx = s->ctx;
     uint32_t pos;
+    uint32_t start;                 /* @mulle-objc@ */
+    int      first = c;             /* @mulle-objc@ */
     JSValue val, val2;
     JSGCRef val2_ref;
     const uint8_t *buf;
@@ -7987,6 +8206,7 @@ static void js_parse_ident(JSParseState *s, JSToken *token,
     string_buffer_putc(ctx, b, c); /* no allocation */
     buf = s->source_buf;
     pos = *ppos;
+    start = pos;                    /* @mulle-objc@ */
     while (pos < s->buf_len) {
         c = buf[pos];
         if (!is_ident_next(c))
@@ -8007,6 +8227,14 @@ static void js_parse_ident(JSParseState *s, JSToken *token,
     if (val != val2)
         js_free(ctx, JS_VALUE_TO_PTR(val2));
     token->value = val;
+    /* @mulle-objc@: allow "id" as alias for "var" > */
+    if (s->ctx->objective_c_enabled &&
+        first == 'i' && (pos - start) == 1 && s->source_buf[start] == 'd') {
+        token->val = TOK_VAR;
+        *ppos = pos;
+        return;
+    }
+    /* @mulle-objc@: allow "id" as alias for "var" < */
     if (JS_IsPtr(val)) {
         const JSWord *atom_start, *atom_last, *ptr;
         atom_start = ctx->atom_table;
@@ -8340,6 +8568,30 @@ static void next_token(JSParseState *s)
             goto def_token;
         }
         break;
+    /* @mulle-objc@: the Objective-C string literal @"..." > */
+    case '@':
+        /*
+         * Lexed as an ordinary JavaScript string on purpose. The @ only says
+         * "this is a literal"; *what* the literal is worth is a boxed
+         * Objective-C type, and the one place that knows is the receiver's
+         * method signature. So the value stays a string and the bridge boxes
+         * it on the way into the method -- which is also why @"..." needs no
+         * type table here and cannot get the type wrong.
+         *
+         * Only the double quoted form: @'x' would be an Objective-C *char*,
+         * and guessing that from a string is the kind of quiet wrong answer
+         * worth refusing.
+         */
+        if (s->ctx->objective_c_enabled && p[1] == '"') {
+            c = '"';
+            p += 2;                     /* past the @ and the opening quote */
+            pos = p - s->source_buf;
+            s->token.value = js_parse_string(s, &pos, c);
+            s->token.val = TOK_STRING;
+            p = s->source_buf + pos;    /* may have moved */
+            break;
+        }
+        goto def_token;
     default:
         if (c >= 128) {
             js_parse_error(s, "unexpected character");
@@ -9220,6 +9472,21 @@ static JSValue js_parse_pop_val(JSParseState *s)
     case 6: goto parse_state6;\
     }
 
+/* @mulle-objc@: PARSE_START7() plus one state for the message-send path */
+#define PARSE_START8()                          \
+    switch(state) {\
+    case PARSE_STATE_INIT: break;\
+    default: abort();\
+    case 0: goto parse_state0;\
+    case 1: goto parse_state1;\
+    case 2: goto parse_state2;\
+    case 3: goto parse_state3;                  \
+    case 4: goto parse_state4;\
+    case 5: goto parse_state5;\
+    case 6: goto parse_state6;\
+    case 7: goto parse_state7;\
+    }
+
 #define PARSE_START12()                          \
     switch(state) {\
     case PARSE_STATE_INIT: break;\
@@ -9360,8 +9627,12 @@ static void js_emit_push_number(JSParseState *s, double d)
 static int js_parse_postfix_expr(JSParseState *s, int state, int parse_flags)
 {
     BOOL is_new = FALSE;
+    /* Must be initialized here, above PARSE_START8(): a resumed call jumps
+       straight to a parse_stateN label, so an initializer placed any lower
+       would be skipped and the variable would be read uninitialized. */
+    JSContext *ctx = s->ctx;
 
-    PARSE_START7();
+    PARSE_START8();
     switch(s->token.val) {
     case TOK_NUMBER:
         js_emit_push_number(s, s->token.u.d);
@@ -9525,6 +9796,117 @@ static int js_parse_postfix_expr(JSParseState *s, int state, int parse_flags)
             while (s->token.val != ']' && idx < 32) {
                 /* SPEC: we don't accept empty elements */
                 PARSE_CALL_SAVE2(s, 2, js_parse_assign_expr, 0, idx, parse_flags);
+                /* @mulle-objc@: message send, [recv sel] / [recv sel:arg ...] >
+                 *
+                 * The receiver has just been parsed and its value is already
+                 * on the stack, which is exactly what a method call wants.
+                 * A valid array literal can never be followed by an
+                 * identifier (elements are comma separated), so seeing one
+                 * here is unambiguous.
+                 *
+                 * Each selector fragment and each argument is pushed in
+                 * source order, i.e. fragment, arg, fragment, arg ... An
+                 * Objective-C selector is its fragments joined, so each
+                 * fragment carries its own colon ("a:" + "b:" == "a:b:")
+                 * and the host only has to concatenate them. The colon is
+                 * present only when the fragment takes an argument:
+                 * [recv foo] is "foo", not "foo:".
+                 *
+                 * This is deliberately the same wire format MulleJS's
+                 * objc( recv, "a:", 1, "b:", 2) already produces, so one
+                 * host implementation serves both. */
+                if (s->ctx->objective_c_enabled &&
+                    (s->token.val == TOK_IDENT ||
+                     s->token.val >= TOK_FIRST_KEYWORD)) {
+                    static const char send_name[] = "__mulle_objc_send";
+                    JSValue munamed, mname;
+                    JSGCRef mname_ref;
+                    int prop_idx;
+
+                    /* Property lookup compares names by pointer
+                       (find_own_property_inlined), so this has to be the
+                       very same interned string the host function is
+                       registered under -- hence JS_MakeUniqueString, same
+                       as js_parse_ident() does for identifiers. */
+                    mname = JS_NewStringLen(ctx, send_name,
+                                            sizeof(send_name) - 1);
+                    if (JS_IsException(mname))
+                        js_parse_error_mem(s);
+                    JS_PUSH_VALUE(ctx, mname);
+                    munamed = JS_MakeUniqueString(ctx, mname);
+                    JS_POP_VALUE(ctx, mname);
+                    if (JS_IsException(munamed))
+                        js_parse_error_mem(s);
+                    if (munamed != mname)
+                        js_free(ctx, JS_VALUE_TO_PTR(mname));
+
+                    prop_idx = cpool_add(s, munamed);
+                    emit_op_pos(s, OP_get_field2, s->token.source_pos);
+                    emit_u16(s, prop_idx);
+
+                    idx = 0; /* reused as the argument count */
+                    for (;;) {
+                        /* one selector fragment per iteration. The fragment
+                           text is the identifier, which the lexer has
+                           already consumed, so it is read straight from the
+                           source at the token's start offset. */
+                        StringBuffer  b_s, *b = &b_s;
+                        const uint8_t *sbuf;
+                        JSValue       fragment;
+                        uint32_t      p, e;
+                        int           takes_argument;
+
+                        /* source_buf points into a JS string, so the
+                           compacting GC moves it and repairs the field
+                           (see the fixup in js_gc()). A raw pointer into
+                           it must therefore never be held across an
+                           allocation -- hence the re-reads here, and hence
+                           the lexer is only advanced after the text has
+                           been copied out. */
+                        p = s->token.source_pos;
+                        sbuf = s->source_buf;
+                        e = p;
+                        while (e < s->buf_len && is_ident_next(sbuf[e]))
+                            e++;
+
+                        if (string_buffer_push(ctx, b, (int) (e - p) + 1))
+                            js_parse_error_mem(s);
+                        sbuf = s->source_buf; /* may have moved */
+                        while (p < e) {
+                            if (string_buffer_putc(ctx, b, sbuf[p]))
+                                break;
+                            p++;
+                            sbuf = s->source_buf; /* may have moved */
+                        }
+
+                        next_token(s);
+                        takes_argument = (s->token.val == ':');
+                        if (takes_argument) {
+                            if (string_buffer_putc(ctx, b, ':'))
+                                js_parse_error_mem(s);
+                            next_token(s);
+                        }
+
+                        fragment = string_buffer_pop(ctx, b);
+                        js_emit_push_const(s, fragment);
+                        idx++;
+
+                        if (! takes_argument)
+                            break;
+                        PARSE_CALL_SAVE2(s, 7, js_parse_assign_expr, 0,
+                                         idx, parse_flags);
+                        idx++;
+                        if (s->token.val == ']')
+                            break;
+                        if (!(s->token.val == TOK_IDENT ||
+                              s->token.val >= TOK_FIRST_KEYWORD))
+                            js_parse_error(s, "expecting selector after argument");
+                    }
+                    js_parse_expect(s, ']');
+                    emit_op_param(s, OP_call_method, idx, s->token.source_pos);
+                    goto mulle_objc_send_done;
+                }
+                /* @mulle-objc@ < */
                 idx++;
                 /* accept trailing comma */
                 if (s->token.val == ',') {
@@ -9578,6 +9960,10 @@ static int js_parse_postfix_expr(JSParseState *s, int state, int parse_flags)
         js_parse_error(s, "unexpected character in expression");
     }
 
+/* @mulle-objc@: a message send produces a value, so it rejoins the regular
+   suffix handling (member access, call, postfix ++/--) like any other
+   primary expression */
+mulle_objc_send_done:
     for(;;) {
         if (s->token.val == '(' && (parse_flags & PF_ACCEPT_LPAREN)) {
             int opcode, arg_count;
@@ -10832,12 +11218,18 @@ static int js_parse_statement(JSParseState *s, int state, int dummy_param)
                 if (s->token.val != TOK_IDENT)
                     js_parse_error(s, "identifier expected");
                 name = s->token.value;
-                /* XXX: the local scope is not implemented, so we add
-                   a normal variable */
-                if (find_var(s, name) >= 0 || find_ext_var(s, name) >= 0) {
-                    js_parse_error(s, "catch variable already exists");
-                }
-                var_idx = add_var(s, name);
+                /*
+                 * XXX: the local scope is not implemented, so we add a normal
+                 * variable. If the name is already a local, reuse it instead of
+                 * refusing it: the standard gives every catch clause its own
+                 * binding, so two catches with the same variable in one function
+                 * are legal, and rejecting that rejected valid code. A name that
+                 * only exists in an enclosing function gets a new local here,
+                 * which shadows it, as it should.
+                 */
+                var_idx = find_var(s, name);
+                if (var_idx < 0)
+                    var_idx = add_var(s, name);
                 next_token(s);
                 js_parse_expect(s, ')');
                 
@@ -10905,6 +11297,16 @@ static int js_parse_statement(JSParseState *s, int state, int dummy_param)
             emit_op(s, OP_ret);
             emit_label(s, &label_end);
         }
+        break;
+    case TOK_DEBUGGER:
+        /*
+         * A debugger statement does nothing when no debugger is attached,
+         * which is the only mode this engine has. It is accepted rather than
+         * reported as an unexpected token: it is legal ECMAScript, and scripts
+         * that carry one are expected to run unchanged.
+         */
+        next_token(s);
+        js_parse_expect_semi(s);
         break;
     case ';':
         /* empty statement */
@@ -12230,7 +12632,13 @@ static void gc_mark_all(JSContext *ctx, BOOL keep_atoms)
                 for(;;) {
                     JSObject *p = (void *)ptr1;
                     /* call the user finalizer if needed */
+                    /* mulle-quickjs: the generated finalizer table has
+                       (class_count - JS_CLASS_USER) entries. The class id
+                       check alone is not enough -- it has to be bounded by
+                       class_count too, or this indexes past the end of the
+                       table and calls whatever follows as a function. */
                     if (p->mtag == JS_MTAG_OBJECT && p->class_id >= JS_CLASS_USER &&
+                        p->class_id < (int) ctx->class_count &&
                         ctx->c_finalizer_table[p->class_id - JS_CLASS_USER] != NULL) {
                         ctx->c_finalizer_table[p->class_id - JS_CLASS_USER](ctx, p->u.user.opaque);
                     }

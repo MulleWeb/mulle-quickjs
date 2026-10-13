@@ -26,6 +26,7 @@
 #define MQUICKJS_H
 
 #include <inttypes.h>
+#include <stddef.h> /* size_t: this header uses it, so it must be self-contained */
 
 #if defined(__GNUC__) || defined(__clang__)
 #define __js_printf_like(f, a)   __attribute__((format(printf, f, a)))
@@ -268,6 +269,30 @@ JSContext *JS_NewContext2(void *mem_start, size_t mem_size, const JSSTDLibraryDe
 void JS_FreeContext(JSContext *ctx);
 void JS_SetContextOpaque(JSContext *ctx, void *opaque);
 void *JS_GetContextOpaque(JSContext *ctx);
+/* mulle-quickjs: Objective-C syntax extensions, off by default */
+void JS_EnableObjectiveC(JSContext *ctx, JS_BOOL enable);
+
+/* mulle-quickjs: hook for the Objective-C message send.
+
+   The send [recv a:x b:y] desugars to recv.__mulle_objc_send("a:", x, "b:", y).
+   The engine reassembles the selector and hands the whole call to this hook,
+   so that the embedding application -- the only side that knows the
+   Objective-C runtime -- can resolve the selector and dispatch it. With no
+   hook installed the send returns the selector string, which is what makes
+   the standalone programs meaningful. Returning JS_EXCEPTION propagates the
+   error to JavaScript.
+
+   `selector` is NUL terminated and valid only for the duration of the call.
+   `argv` is the raw argument list in source order: the selector fragment at
+   each even index, and the argument that fragment takes (if any) at the
+   following odd index. A fragment carries a colon exactly when it takes an
+   argument, so the even-index strings concatenate into `selector`. */
+typedef JSValue (*JSObjCSendFunc)(JSContext *ctx, JSValue *this_val,
+                                  const char *selector, int argc,
+                                  JSValue *argv, void *opaque);
+void JS_SetObjCSendFunc(JSContext *ctx, JSObjCSendFunc func, void *opaque);
+JSObjCSendFunc JS_GetObjCSendFunc(JSContext *ctx, void **opaque);
+
 void JS_SetInterruptHandler(JSContext *ctx, JSInterruptHandler *interrupt_handler);
 void JS_SetRandomSeed(JSContext *ctx, uint64_t seed);
 JSValue JS_GetGlobalObject(JSContext *ctx);
@@ -291,6 +316,22 @@ JSValue JS_NewObject(JSContext *ctx);
 JSValue JS_NewArray(JSContext *ctx, int initial_len);
 /* create a C function with an object parameter (closure) */
 JSValue JS_NewCFunctionParams(JSContext *ctx, int func_idx, JSValue params);
+
+/* mulle-quickjs: create a C function that was NOT enumerated in the generated
+   stdlib.
+
+   Without this, a host can only expose a C function by adding it to the stdlib
+   at build time, which is wrong for an embedding application that wants to
+   register its own globals at runtime.
+
+   The table is grown with the C allocator, not from the JS heap: the intended
+   use is a cheap, short lived VM per call, so registering a function must not
+   consume arena space or be subject to the GC.
+
+   Every function registered on a context is released by JS_FreeContext(), so a
+   host does not manage them individually. */
+JSValue JS_NewCFunction(JSContext *ctx, JSCFunction *func, const char *name,
+                        int length);
 JSValue JS_NewDate(JSContext *ctx, double epoch_ms);
 
 #define JS_EVAL_RETVAL    (1 << 0) /* return the last value instead of undefined (slower code) */

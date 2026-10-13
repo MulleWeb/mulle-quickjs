@@ -327,6 +327,9 @@ static JSValue js_performance_now(JSContext *ctx, JSValue *this_val, int argc, J
     return JS_NewInt64(ctx, get_time_ms());
 }
 
+/* provides js_objc_send(), referenced by the generated standard library */
+#include "mulle-objc-send.h"
+
 #include "example_stdlib.h"
 
 static void js_log_func(void *opaque, const void *buf, size_t buf_len)

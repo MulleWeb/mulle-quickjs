@@ -241,6 +241,9 @@ static void run_timers(JSContext *ctx)
     }
 }
 
+/* provides js_objc_send(), referenced by the generated standard library */
+#include "mulle-objc-send.h"
+
 #include "mqjs_stdlib.h"
 
 #define STYLE_DEFAULT    COLOR_BRIGHT_GREEN

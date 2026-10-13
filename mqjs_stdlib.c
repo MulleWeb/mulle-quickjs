@@ -34,6 +34,10 @@
 static const JSPropDef js_object_proto[] = {
     JS_CFUNC_DEF("hasOwnProperty", 1, js_object_hasOwnProperty),
     JS_CFUNC_DEF("toString", 0, js_object_toString),
+    /* mulle-quickjs: target of the Objective-C message-send syntax. On the
+       prototype so that every object can receive a message, matching how
+       wrapped Objective-C objects are exposed to JavaScript. */
+    JS_CFUNC_DEF("__mulle_objc_send", 2, js_objc_send),
     JS_PROP_END,
 };
 
@@ -378,6 +382,22 @@ static const JSPropDef js_global_object[] = {
     JS_PROP_CLASS_DEF("console", &js_console_obj),
     JS_PROP_CLASS_DEF("performance", &js_performance_obj),
     JS_CFUNC_DEF("print", 1, js_print),
+/* mulle-quickjs: the two userdata classes the Objective-C bridge wraps values
+   in -- "id" for a mulle-objc object and "void *" for a raw pointer, matching
+   mulle_js_new_object()/_mulle_js_object_get_id() in MulleJS. They are user
+   classes because their payload is a host pointer this engine never
+   interprets, and they are referenced from here rather than defined here
+   because only the embedding program knows which tags it needs: the symbols
+   are supplied by the includer (MulleJS's own stdlib), exactly as
+   CONFIG_CLASS_EXAMPLE gets them from mqjs_example.c. Inert unless the macro
+   is defined, so `mqjs_stdlib` still builds standalone.
+
+   The classes are deliberately not constructible from JavaScript: a wrapper
+   is only ever created from C via JS_NewObjectClassUser(). */
+#ifdef CONFIG_CLASS_MULLEJS
+    JS_PROP_CLASS_DEF("id", &mjs_id_class),
+    JS_PROP_CLASS_DEF("void *", &mjs_voidptr_class),
+#endif
 #ifdef CONFIG_CLASS_EXAMPLE
     JS_PROP_CLASS_DEF("Rectangle", &js_rectangle_class),
     JS_PROP_CLASS_DEF("FilledRectangle", &js_filled_rectangle_class),
