@@ -282,6 +282,13 @@ void JS_EnableObjectiveC(JSContext *ctx, JS_BOOL enable);
    the standalone programs meaningful. Returning JS_EXCEPTION propagates the
    error to JavaScript.
 
+   `this_val` is the receiver, and it may be nil: a send to nil is legal in
+   Objective-C, so the sugar does not refuse a null or undefined receiver. The
+   engine reads the send function off the global object in that case (a nil has
+   no properties of its own, but a receiver of null must still reach this hook),
+   and passes the nil through as `this` -- which is what lets the hook answer
+   nil, the way an Objective-C send to nil does, instead of failing.
+
    `selector` is NUL terminated and valid only for the duration of the call.
    `argv` is the raw argument list in source order: the selector fragment at
    each even index, and the argument that fragment takes (if any) at the
@@ -317,6 +324,31 @@ typedef JSValue (*JSClassLookupFunc)(JSContext *ctx, const char *name,
 void JS_SetObjCClassLookupFunc(JSContext *ctx, JSClassLookupFunc func,
                                void *opaque);
 JSClassLookupFunc JS_GetObjCClassLookupFunc(JSContext *ctx, void **opaque);
+
+/* mulle-quickjs: hook for "is this identifier a type name?".
+
+   A typed local declaration is the one place where Objective-C source is not
+   JavaScript: `Foo * bar;` is a declaration when Foo names a type, and `a * b;`
+   is a multiplication when it does not. The engine cannot decide that on its
+   own and never will -- it has no types of its own, its notion of a value is
+   JavaScript's -- and which names are types is a property of the program being
+   interpreted. So the host is asked.
+
+   The question is asked about *text*: `name` is the identifier exactly as the
+   source spells it, so `unsigned int` is two questions and both are answered
+   yes, which is how a type written as two words works. It must not call back
+   into the engine, and it cannot fail: a name is a type or it is not.
+
+   The hook is consulted only where a declaration can start -- the beginning of
+   a statement, and the initialiser of a for loop -- never while lexing, so an
+   ordinary script pays nothing for it. With no hook installed there are no type
+   names, and the extension is inert even when it is enabled.
+
+   `name` is NUL terminated, and it is a copy: the source it came from is not.
+   It is valid only for the duration of the call. */
+typedef int (*JSTypeNameFunc)(JSContext *ctx, const char *name, void *opaque);
+void JS_SetObjCTypeNameFunc(JSContext *ctx, JSTypeNameFunc func, void *opaque);
+JSTypeNameFunc JS_GetObjCTypeNameFunc(JSContext *ctx, void **opaque);
 
 void JS_SetInterruptHandler(JSContext *ctx, JSInterruptHandler *interrupt_handler);
 void JS_SetRandomSeed(JSContext *ctx, uint64_t seed);

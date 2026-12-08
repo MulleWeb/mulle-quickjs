@@ -102,6 +102,11 @@ DEF(         regexp, 1, 2, 1, none) /* create a RegExp object from the pattern a
 
 DEF(      get_field, 3, 1, 1, const16) /* obj -> val */
 DEF(     get_field2, 3, 1, 2, const16) /* obj -> obj val */
+/* mulle-quickjs: get_field2 for a message send, where a receiver that is null
+   or undefined is allowed. Such a receiver has the engine's send looked up on
+   the global object instead of on itself, so that [nil foo] reaches the send
+   hook rather than throwing on a property read of null. */
+DEF(objc_get_field2, 3, 1, 2, const16) /* obj -> obj val */
 DEF(      put_field, 3, 2, 0, const16) /* obj val -> */
 DEF(   get_array_el, 1, 2, 1, none) /* obj prop -> val */
 DEF(  get_array_el2, 1, 2, 2, none) /* obj prop -> obj value */

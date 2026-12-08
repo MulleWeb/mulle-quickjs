@@ -223,6 +223,8 @@ struct JSContext {
     JSClassLookupFunc objc_class_lookup_func; /* mulle-quickjs: a name that is
                                                  not a variable as a class */
     void *objc_class_lookup_opaque;
+    JSTypeNameFunc objc_type_name_func; /* mulle-quickjs: is a name a type? */
+    void *objc_type_name_opaque;
     /* mulle-quickjs: C functions registered at runtime by the host, so an
        embedding application does not have to enumerate them in a generated
        stdlib. Deliberately allocated with the C allocator rather than from the
@@ -3797,6 +3799,24 @@ JSClassLookupFunc JS_GetObjCClassLookupFunc(JSContext *ctx, void **opaque)
     return ctx->objc_class_lookup_func;
 }
 
+/* mulle-quickjs: the host says which names are type names, so that a typed
+ * local declaration can be told from an expression. Zeroed context, so the
+ * default is no hook, which leaves typed declarations unparseable.
+ */
+void JS_SetObjCTypeNameFunc(JSContext *ctx, JSTypeNameFunc func, void *opaque)
+{
+    ctx->objc_type_name_func   = func;
+    ctx->objc_type_name_opaque = opaque;
+}
+
+
+JSTypeNameFunc JS_GetObjCTypeNameFunc(JSContext *ctx, void **opaque)
+{
+    if (opaque)
+        *opaque = ctx->objc_type_name_opaque;
+    return ctx->objc_type_name_func;
+}
+
 void *JS_GetContextOpaque(JSContext *ctx)
 {
     return ctx->opaque;
@@ -6170,6 +6190,18 @@ JSValue JS_Call(JSContext *ctx, int call_flags)
             sp--;
             sp[0] = sp[1];
             goto get_field_common;
+        CASE(OP_objc_get_field2):
+            /* mulle-quickjs: like get_field2, but for the receiver of a
+               message send, where a nil receiver is legal. A null or undefined
+               receiver has no properties to read, so the engine's send is
+               looked up on the global object instead; the receiver is kept as
+               `this`, which is what lets the hook answer nil for [nil foo]
+               rather than the property read throwing. */
+            sp--;
+            sp[0] = sp[1];
+            if (JS_IsNull(sp[1]) || JS_IsUndefined(sp[1]))
+                sp[0] = ctx->global_obj;
+            goto get_field_common;
         CASE(OP_get_field):
         get_field_common:
             {
@@ -8117,6 +8149,121 @@ static void js_parse_seek_token(JSParseState *s, const JSParsePos *sp)
     next_token(s);
 }
 
+/* @mulle-objc@: is the identifier of the current token a type name?
+ *
+ * The engine keeps no list of type names, because a type is not one of its
+ * concepts: `Foo * bar;` is a declaration when Foo names a type and `a * b;`
+ * is a multiplication when it does not, and which names are types belongs to
+ * the program being interpreted. So the host is asked
+ * (JS_SetObjCTypeNameFunc), and it is asked in *text*, straight from the
+ * source -- which is why answering costs no string, and why a type written as
+ * two words ("unsigned int") is two questions, each answered by the host.
+ *
+ * Only asked where a declaration can start, never while lexing: a script that
+ * declares nothing never reaches this.
+ */
+static BOOL js_parse_is_objc_type_name(JSParseState *s)
+{
+    JSTypeNameFunc func;
+    const uint8_t  *p;
+    char           name[256];
+    size_t         len;
+
+    func = s->ctx->objc_type_name_func;
+    if (! func || s->token.val != TOK_IDENT)
+        return FALSE;
+
+    /* the token is an identifier, so its text runs from source_pos (its first
+       character) to the first character that cannot be part of one */
+    len = 0;
+    p = s->source_buf + s->token.source_pos;
+    while (is_ident_next(p[len]))
+        ++len;
+    if (len >= sizeof(name))
+        return FALSE;
+
+    memcpy(name, p, len);
+    name[len] = '\0';
+
+    return ((*func)(s->ctx, name, s->ctx->objc_type_name_opaque) != 0);
+}
+
+
+/* @mulle-objc@: is the current token a word of a type?
+ *
+ * A type name is the host's answer (js_parse_is_objc_type_name), with one word
+ * the engine keeps for itself: `const` is a JavaScript keyword, so it never
+ * arrives at the host as an identifier. This engine has no const declaration
+ * (TOK_CONST is not accepted as a statement anywhere), so reading a `const` as
+ * a qualifier in front of a type name costs nothing -- and it stays the error it
+ * is when it stands alone, which is what is_objc_typed_var() is for.
+ */
+static BOOL js_parse_is_objc_type_word(JSParseState *s)
+{
+    return (s->token.val == TOK_CONST || js_parse_is_objc_type_name(s));
+}
+
+
+/* @mulle-objc@: consume the type of a typed local declaration, its first word
+ * being the current token. A type may be several words, and each of them is
+ * either a name the host knows or the qualifier above.
+ */
+static void js_parse_objc_type(JSParseState *s)
+{
+    do {
+        next_token(s);
+    } while (js_parse_is_objc_type_word(s));
+}
+
+
+/* @mulle-objc@: is the current token the start of a typed local declaration?
+ *
+ * The type name is the host's decision (js_parse_is_objc_type_name); what is
+ * left is whether a declarator follows it, which is what makes it a
+ * declaration rather than an expression: a type name used as a value is an
+ * ordinary variable read, so `Foo` alone, or `Foo < bar`, stays an expression.
+ * A declaration is then a name after the stars -- and the stars belong to the
+ * declarator, not to the type (`char *a, b;` declares one pointer and one
+ * char), which is why they are read here and again per declarator.
+ *
+ * Nothing is consumed: the tokens are read and js_parse_seek_token re-reads
+ * them, exactly as the for loop does with its third expression.
+ */
+static BOOL is_objc_typed_var(JSParseState *s)
+{
+    JSParsePos pos;
+    BOOL       rval;
+
+    if (! s->ctx->objective_c_enabled)
+        return FALSE;
+
+    /* as the *first* word, the qualifier has to be followed by a type name: a
+       declaration is what `const char *c;` is, and `const c = 1;` is not a
+       declaration of c (it is nothing at all -- this engine has no const) */
+    if (s->token.val == TOK_CONST) {
+        if (! s->ctx->objc_type_name_func)
+            return FALSE;
+        js_parse_get_pos(s, &pos);
+        next_token(s);
+        rval = js_parse_is_objc_type_name(s);
+        js_parse_seek_token(s, &pos);
+        return rval;
+    }
+
+    if (! js_parse_is_objc_type_name(s))
+        return FALSE;
+
+    js_parse_get_pos(s, &pos);
+    next_token(s);
+    while (js_parse_is_objc_type_word(s))
+        next_token(s);
+    while (s->token.val == '*' || s->token.val == TOK_POW)
+        next_token(s);
+    rval = (s->token.val == TOK_IDENT);
+    js_parse_seek_token(s, &pos);
+    return rval;
+}
+
 /* same as js_skip_parens but go back to the current token */
 static int js_parse_skip_parens_token(JSParseState *s)
 {
@@ -8316,6 +8463,29 @@ static void js_parse_ident(JSParseState *s, JSToken *token,
         return;
     }
     /* @mulle-objc@: allow "id" as alias for "var" < */
+    /* @mulle-objc@: allow "self" as alias for "this" >
+     *
+     * One word, one place, like "id" above: inside a method body the receiver
+     * is called self, and there is nothing else it could be. Both aliases are
+     * keyword *tokens*, and a keyword token is accepted wherever a property
+     * name is expected (obj.self, { self: 1 }), so the price is one word that
+     * cannot be a variable name while Objective-C is enabled -- `var self = x`
+     * does not compile here. That is deliberate: the alternative is a global
+     * the host has to bind before every call, which is wrong for a method that
+     * calls back into another one (and for anything reentrant).
+     *
+     * `start` is the character *after* the first one (the caller has already
+     * stepped past it), which is why "id" checks for 'd' and this one for the
+     * remaining "elf": `first` carries the first letter.
+     */
+    if (s->ctx->objective_c_enabled &&
+        first == 's' && (pos - start) == 3 &&
+        ! memcmp( s->source_buf + start, "elf", 3)) {
+        token->val = TOK_THIS;
+        *ppos = pos;
+        return;
+    }
+    /* @mulle-objc@: allow "self" as alias for "this" < */
     if (JS_IsPtr(val)) {
         const JSWord *atom_start, *atom_last, *ptr;
         atom_start = ctx->atom_table;
@@ -8672,6 +8842,34 @@ static void next_token(JSParseState *s)
             p = s->source_buf + pos;    /* may have moved */
             break;
         }
+        /* @mulle-objc@: the collection and boxed literals, @[] @{} @() @1 >
+         *
+         * Here the @ is punctuation and the character after it says what the
+         * literal is, so it is dropped and that character is lexed as the
+         * token it is: an array literal, an object literal, a parenthesised
+         * expression, a number. The value stays JavaScript's and the bridge
+         * boxes it on the way into a method -- the same rule @"..." lives by --
+         * so no type is guessed here either, and the signature of the method
+         * that receives it still decides what @[] or @(3) is worth. @1 and
+         * @( 1) are the same value in a method call, so they are the same
+         * value here.
+         *
+         * The token is taken to start after the @ (the bracket, or the first
+         * digit) so that a parse error points at the thing that is wrong.
+         */
+        if (s->ctx->objective_c_enabled &&
+            (p[1] == '[' || p[1] == '{' || p[1] == '(')) {
+            p++;
+            s->token.source_pos = p - s->source_buf;
+            c = *p;
+            goto def_token;             /* sets the token and steps past it */
+        }
+        if (s->ctx->objective_c_enabled && p[1] >= '0' && p[1] <= '9') {
+            p++;
+            s->token.source_pos = p - s->source_buf;
+            goto parse_number;          /* entered at the digit */
+        }
+        /* @mulle-objc@ < */
         goto def_token;
     default:
         if (c >= 128) {
@@ -9933,7 +10131,10 @@ static int js_parse_postfix_expr(JSParseState *s, int state, int parse_flags)
                         js_free(ctx, JS_VALUE_TO_PTR(mname));
 
                     prop_idx = cpool_add(s, munamed);
-                    emit_op_pos(s, OP_get_field2, s->token.source_pos);
+                    /* objc_get_field2 rather than get_field2: the receiver of
+                       a send may be nil, and a nil receiver has to reach the
+                       send hook instead of throwing here */
+                    emit_op_pos(s, OP_objc_get_field2, s->token.source_pos);
                     emit_u16(s, prop_idx);
 
                     idx = 0; /* reused as the argument count */
@@ -10797,13 +10998,27 @@ static void put_var(JSParseState *s, JSVarRefKindEnum var_kind, int var_idx, JSS
     emit_var(s, opcode, var_idx, source_pos);
 }
 
-static void js_parse_var(JSParseState *s, BOOL in_accepted)
+/* The declarators of a variable declaration. `typed` is the Objective-C case:
+ * the type name was already consumed by the caller, and a `*` may precede every
+ * declarator (`NSString *s`, `char *a, *b`).
+ *
+ * The type itself is not remembered. A declared name is an ordinary JavaScript
+ * variable here, because what a value *is* keeps being decided by the value --
+ * the type is there so that Objective-C source parses at all, and what it will
+ * be used for later is checking, not building an ABI.
+ */
+static void js_parse_var(JSParseState *s, BOOL in_accepted, BOOL typed)
 {
     JSVarRefKindEnum var_kind;
     int var_idx;
     JSSourcePos ident_source_pos;
     
     for(;;) {
+        if (typed) {
+            /* TOK_POW, because that is what "**" lexes to */
+            while (s->token.val == '*' || s->token.val == TOK_POW)
+                next_token(s);
+        }
         ident_source_pos = s->token.source_pos;
         if (s->token.val != TOK_IDENT)
             js_parse_error(s, "variable name expected");
@@ -10889,6 +11104,17 @@ static int js_parse_statement(JSParseState *s, int state, int dummy_param)
     } else {
         label_name = JS_NULL;
     }
+
+    /* @mulle-objc@: a local declaration written with a type name, which is how
+       an Objective-C method body declares its variables. Not a case in the
+       switch below, because the token is an identifier like any other and it is
+       what *follows* that decides. */
+    if (is_objc_typed_var(s)) {
+        js_parse_objc_type(s);
+        js_parse_var(s, TRUE, TRUE);
+        js_parse_expect_semi(s);
+        goto done;
+    }
     
     switch(s->token.val) {
     case '{':
@@ -10926,7 +11152,7 @@ static int js_parse_statement(JSParseState *s, int state, int dummy_param)
         break;
     case TOK_VAR:
         next_token(s);
-        js_parse_var(s, TRUE);
+        js_parse_var(s, TRUE, FALSE);
         js_parse_expect_semi(s);
         break;
     case TOK_IF:
@@ -11108,7 +11334,11 @@ static int js_parse_statement(JSParseState *s, int state, int dummy_param)
                 if (s->token.val != ';') {
                     if (s->token.val == TOK_VAR) {
                         next_token(s);
-                        js_parse_var(s, FALSE);
+                        js_parse_var(s, FALSE, FALSE);
+                    } else if (is_objc_typed_var(s)) {
+                        /* @mulle-objc@: for( int i = 0; ...) */
+                        js_parse_objc_type(s);
+                        js_parse_var(s, FALSE, TRUE);
                     } else {
                         js_parse_expr2(s, PF_NO_IN | PF_DROP);
                     }
