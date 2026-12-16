@@ -25,6 +25,11 @@
 #ifndef MQUICKJS_H
 #define MQUICKJS_H
 
+/* Version of the mulle-quickjs fork. Kept in sync by mulle-project-version,
+ * see .mulle/etc/project/version-info.sh.
+ */
+#define MULLE_QUICKJS_VERSION "0.1.0"
+
 #include <inttypes.h>
 #include <stddef.h> /* size_t: this header uses it, so it must be self-contained */
 
