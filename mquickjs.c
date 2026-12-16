@@ -1322,6 +1322,15 @@ static JSString *get_string_ptr(JSContext *ctx, JSStringCharBuf *buf,
 {
     if (JS_VALUE_GET_SPECIAL_TAG(val) == JS_TAG_STRING_CHAR) {
         JSString *p = (JSString *)buf;
+        /* The header is not byte sized: mtag, size, is_unique, is_ascii,
+           is_numeric and len share whole JSWords, and callers such as
+           is_num_string() test those words as a whole (len and is_ascii plus
+           the numeric flag live in one word). Assigning only some of the
+           fields leaves the other bits of the word uninitialised, which
+           valgrind reports as a conditional on an undefined value as soon as
+           the string is looked at. Zero the header before filling it in, so
+           every bit of the words the readers load is defined. */
+        memset(p, 0, sizeof(*p));
         p->is_unique = FALSE;
         p->is_ascii = JS_VALUE_GET_SPECIAL_VALUE(val) <= 0x7f;
         p->len = get_short_string(p->buf, val);
